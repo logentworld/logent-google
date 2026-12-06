@@ -10,6 +10,7 @@ import com.sleepysoong.logent.plugin.ToolSpec
 import com.sleepysoong.logent.plugin.stringProperty
 import com.sleepysoong.logent.plugin.text
 import com.sleepysoong.logent.plugin.toolSpec
+import java.util.Locale
 import kotlinx.serialization.json.JsonObject
 
 /** Google 앱의 Android 패키지와 웹 대체 URL이에요. */
@@ -27,28 +28,19 @@ internal enum class GoogleAppsTarget(
     ;
 
     companion object {
+        private val BY_NAME: Map<String, GoogleAppsTarget> = entries.associateBy { it.name }
+
         fun from(value: String?): GoogleAppsTarget? {
-            val normalized = value?.trim()?.uppercase() ?: return null
-            return entries.firstOrNull { it.name == normalized }
+            val normalized = value?.trim()?.uppercase(Locale.ROOT) ?: return null
+            return BY_NAME[normalized]
         }
     }
 }
 
 /** `google_apps` 도구예요. 설치된 앱을 우선 열고, 없으면 웹 URL을 열어요. */
 internal class GoogleAppsTool {
-    val spec: ToolSpec = toolSpec(
-        name = "google_apps",
-        description = "Android 기기에서 지메일·드라이브·포토·캘린더·지도·유튜브 앱을 연다. " +
-            "앱이 설치되어 있지 않으면 같은 서비스의 웹 페이지를 연다. " +
-            "파일을 읽거나 쓰지 않고 앱 화면만 띄운다.",
-        required = listOf("app"),
-    ) {
-        stringProperty(
-            "app",
-            "열 앱이에요",
-            listOf("gmail", "drive", "photos", "calendar", "maps", "youtube"),
-        )
-    }
+    val spec: ToolSpec
+        get() = SPEC
 
     fun execute(host: PluginHost, arguments: JsonObject): ToolResult {
         val target = GoogleAppsTarget.from(arguments.text("app"))
@@ -79,4 +71,22 @@ internal class GoogleAppsTool {
     }
 
     private fun error(message: String): ToolResult = ToolResult(message, isError = true)
+
+    private companion object {
+        val SPEC: ToolSpec by lazy {
+            toolSpec(
+                name = "google_apps",
+                description = "Android 기기에서 지메일·드라이브·포토·캘린더·지도·유튜브 앱을 연다. " +
+                    "앱이 설치되어 있지 않으면 같은 서비스의 웹 페이지를 연다. " +
+                    "파일을 읽거나 쓰지 않고 앱 화면만 띄운다.",
+                required = listOf("app"),
+            ) {
+                stringProperty(
+                    "app",
+                    "열 앱이에요",
+                    listOf("gmail", "drive", "photos", "calendar", "maps", "youtube"),
+                )
+            }
+        }
+    }
 }

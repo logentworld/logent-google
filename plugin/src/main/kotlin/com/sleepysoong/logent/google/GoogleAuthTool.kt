@@ -6,23 +6,16 @@ import com.sleepysoong.logent.plugin.ToolSpec
 import com.sleepysoong.logent.plugin.stringProperty
 import com.sleepysoong.logent.plugin.text
 import com.sleepysoong.logent.plugin.toolSpec
+import java.util.Locale
 import kotlinx.serialization.json.JsonObject
 
 /** Google 계정 연결 상태를 다루는 `google_auth` 도구예요. */
 internal class GoogleAuthTool(private val auth: GoogleAuth) {
-    val spec: ToolSpec = toolSpec(
-        name = "google_auth",
-        description = "Google OAuth 2.0 Device Authorization Grant로 계정을 연결한다. " +
-            "start는 사용자 코드와 승인 URL을 돌려주고, 사용자가 브라우저에서 승인한 뒤 poll을 실행한다. " +
-            "status는 연결 여부와 부여된 범위만 보여 주고, logout은 저장된 갱신 토큰을 삭제한다. " +
-            "액세스 토큰·갱신 토큰·device_code 값은 절대 출력하지 않는다.",
-        required = listOf("action"),
-    ) {
-        stringProperty("action", "작업이에요", listOf("start", "poll", "status", "logout"))
-    }
+    val spec: ToolSpec
+        get() = SPEC
 
     suspend fun execute(host: PluginHost, arguments: JsonObject): ToolResult {
-        return when (arguments.text("action")?.trim()?.lowercase()) {
+        return when (arguments.text("action")?.trim()?.lowercase(Locale.ROOT)) {
             "start" -> start(host)
             "poll" -> poll(host)
             "status" -> status(host)
@@ -92,21 +85,23 @@ internal class GoogleAuthTool(private val auth: GoogleAuth) {
 
     private fun status(host: PluginHost): ToolResult {
         val status = auth.status(host)
-        val lines = mutableListOf<String>()
-        if (status.connected) {
-            lines += "Google 계정이 연결되어 있어요."
-            lines += if (status.scopes.isBlank()) {
-                "기록된 범위가 없어요. google_auth start로 다시 연결하면 범위가 기록돼요."
-            } else {
-                "부여된 범위: ${status.scopes}"
-            }
-        } else {
-            lines += "Google 계정이 연결되어 있지 않아요. google_auth start로 연결해 주세요."
-        }
-        if (!status.clientConfigured) {
-            lines += "OAuth 클라이언트 ID 또는 보안 비밀이 설정되지 않았어요. Google Cloud Console에서 만든 값을 설정에 입력해 주세요."
-        }
-        return ToolResult(lines.joinToString("\n"))
+        return ToolResult(
+            buildString {
+                if (status.connected) {
+                    append("Google 계정이 연결되어 있어요.\n")
+                    if (status.scopes.isBlank()) {
+                        append("기록된 범위가 없어요. google_auth start로 다시 연결하면 범위가 기록돼요.")
+                    } else {
+                        append("부여된 범위: ").append(status.scopes)
+                    }
+                } else {
+                    append("Google 계정이 연결되어 있지 않아요. google_auth start로 연결해 주세요.")
+                }
+                if (!status.clientConfigured) {
+                    append("\nOAuth 클라이언트 ID 또는 보안 비밀이 설정되지 않았어요. Google Cloud Console에서 만든 값을 설정에 입력해 주세요.")
+                }
+            },
+        )
     }
 
     private fun logout(host: PluginHost): ToolResult =
@@ -121,4 +116,19 @@ internal class GoogleAuthTool(private val auth: GoogleAuth) {
                 ToolResult("갱신 토큰을 삭제하지 못했어요: ${error.message.orEmpty()}", isError = true)
             },
         )
+
+    private companion object {
+        val SPEC: ToolSpec by lazy {
+            toolSpec(
+                name = "google_auth",
+                description = "Google OAuth 2.0 Device Authorization Grant로 계정을 연결한다. " +
+                    "start는 사용자 코드와 승인 URL을 돌려주고, 사용자가 브라우저에서 승인한 뒤 poll을 실행한다. " +
+                    "status는 연결 여부와 부여된 범위만 보여 주고, logout은 저장된 갱신 토큰을 삭제한다. " +
+                    "액세스 토큰·갱신 토큰·device_code 값은 절대 출력하지 않는다.",
+                required = listOf("action"),
+            ) {
+                stringProperty("action", "작업이에요", listOf("start", "poll", "status", "logout"))
+            }
+        }
+    }
 }

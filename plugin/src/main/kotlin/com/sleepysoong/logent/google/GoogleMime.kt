@@ -29,6 +29,37 @@ internal object GoogleMime {
     private val DATE_ONLY = Regex("""^\d{4}-\d{2}-\d{2}$""")
     private val MIME_TYPE = Regex("""^[A-Za-z0-9!#&^_.+-]+/[A-Za-z0-9!#&^_.+-]+$""")
 
+    private val BASE64_ENCODER: Base64.Encoder = Base64.getEncoder()
+    private val BASE64_URL_ENCODER: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
+    private val BASE64_URL_DECODER: Base64.Decoder = Base64.getUrlDecoder()
+    private val BASE64_MIME_ENCODER: Base64.Encoder =
+        Base64.getMimeEncoder(76, byteArrayOf('\r'.code.toByte(), '\n'.code.toByte()))
+
+    private val TEXT_APPLICATION_MIMES: Set<String> = hashSetOf(
+        "application/json",
+        "application/xml",
+        "application/xhtml+xml",
+        "application/javascript",
+        "application/x-javascript",
+        "application/x-ndjson",
+        "application/yaml",
+        "application/x-yaml",
+        "application/toml",
+        "application/sql",
+        "application/graphql",
+        "application/csv",
+    )
+
+    private val UNRESERVED_ASCII = BooleanArray(128).apply {
+        for (c in 'A'..'Z') this[c.code] = true
+        for (c in 'a'..'z') this[c.code] = true
+        for (c in '0'..'9') this[c.code] = true
+        this['-'.code] = true
+        this['_'.code] = true
+        this['.'.code] = true
+        this['~'.code] = true
+    }
+
     /** 헤더에 그대로 넣어도 되는 단순 MIME 타입인지 확인해요. */
     fun isValidMimeType(value: String): Boolean = MIME_TYPE.matches(value.trim())
 
@@ -37,62 +68,120 @@ internal object GoogleMime {
         val mime = mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
         if (mime.startsWith("text/")) return true
         if (mime.endsWith("+json") || mime.endsWith("+xml")) return true
-        return mime in setOf(
-            "application/json",
-            "application/xml",
-            "application/xhtml+xml",
-            "application/javascript",
-            "application/x-javascript",
-            "application/x-ndjson",
-            "application/yaml",
-            "application/x-yaml",
-            "application/toml",
-            "application/sql",
-            "application/graphql",
-            "application/csv",
-        )
+        return mime in TEXT_APPLICATION_MIMES
     }
 
     /** RFC 3986 형식으로 쿼리·폼 값을 인코딩해요. 공백은 `%20`이에요. */
-    fun percentEncode(value: String): String = buildString {
-        for (byte in value.toByteArray(Charsets.UTF_8)) {
-            val code = byte.toInt() and 0xFF
-            val char = code.toChar()
-            if (char in 'A'..'Z' || char in 'a'..'z' || char in '0'..'9' ||
-                char == '-' || char == '_' || char == '.' || char == '~'
-            ) {
-                append(char)
-            } else {
-                append('%').append(HEX[code shr 4]).append(HEX[code and 0x0F])
+    fun percentEncode(value: String): String {
+        var firstEncoded = -1
+        for (i in value.indices) {
+            if (!isUnreservedAscii(value[i])) {
+                firstEncoded = i
+                break
             }
+        }
+        if (firstEncoded < 0) return value
+        return buildString(value.length + 16) {
+            append(value, 0, firstEncoded)
+            appendPercentEncoded(this, value, firstEncoded)
         }
     }
 
     /** `application/x-www-form-urlencoded` 본문을 만들어요. */
-    fun formBody(vararg pairs: Pair<String, String>): String =
-        pairs.joinToString("&") { (key, value) -> "${percentEncode(key)}=${percentEncode(value)}" }
+    fun formBody(vararg pairs: Pair<String, String>): String {
+        if (pairs.isEmpty()) return ""
+        val estimated = pairs.sumOf { it.first.length + it.second.length + 2 }
+        return buildString(estimated) {
+            pairs.forEachIndexed { index, (key, value) ->
+                if (index > 0) append('&')
+                appendPercentEncoded(this, key)
+                append('=')
+                appendPercentEncoded(this, value)
+            }
+        }
+    }
+
+    /** 문자열을 바이트 배열로 복사하지 않고 UTF-8 바이트 수가 [maxBytes]를 넘는지 확인해요. */
+    fun exceedsUtf8Bytes(value: String, maxBytes: Int): Boolean {
+        if (value.length > maxBytes) return true
+        if (value.length <= maxBytes / 3) return false
+        var bytes = 0
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            val charBytes = when {
+                ch.code < 0x80 -> 1
+                ch.code < 0x800 -> 2
+                ch.isHighSurrogate() && i + 1 < value.length && value[i + 1].isLowSurrogate() -> {
+                    i += 1
+                    4
+                }
+                ch.isSurrogate() -> 1
+                else -> 3
+            }
+            bytes += charBytes
+            if (bytes > maxBytes) return true
+            i += 1
+        }
+        return false
+    }
+
+    /** 줄바꿈을 공백으로 바꾸며 최대 [maxChars]자까지만 [target]에 이어 붙여요. */
+    fun appendSingleLine(target: StringBuilder, text: String, maxChars: Int) {
+        val end = minOf(text.length, maxChars)
+        for (i in 0 until end) {
+            val ch = text[i]
+            target.append(if (ch == '\n' || ch == '\r') ' ' else ch)
+        }
+    }
 
     fun base64UrlEncode(text: String): String = base64UrlEncode(text.toByteArray(Charsets.UTF_8))
 
-    fun base64UrlEncode(bytes: ByteArray): String =
-        Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    fun base64UrlEncode(bytes: ByteArray): String = BASE64_URL_ENCODER.encodeToString(bytes)
 
     fun base64UrlDecode(text: String): ByteArray {
-        val cleaned = text.filterNot { it.isWhitespace() }
-        val padded = cleaned + "=".repeat((4 - cleaned.length % 4) % 4)
-        return Base64.getUrlDecoder().decode(padded)
+        var hasWhitespace = false
+        for (i in text.indices) {
+            if (text[i].isWhitespace()) {
+                hasWhitespace = true
+                break
+            }
+        }
+        val cleaned = if (!hasWhitespace) {
+            text
+        } else {
+            buildString(text.length) {
+                for (i in text.indices) {
+                    val ch = text[i]
+                    if (!ch.isWhitespace()) append(ch)
+                }
+            }
+        }
+        return BASE64_URL_DECODER.decode(cleaned)
     }
 
     fun base64UrlDecodeToString(text: String): String =
         String(base64UrlDecode(text), Charsets.UTF_8)
 
     /** Drive 쿼리 문법에서 작은따옴표와 역슬래시를 이스케이프해요. */
-    fun escapeDriveQueryValue(value: String): String = buildString {
-        for (char in value) {
-            when (char) {
-                '\\' -> append("\\\\")
-                '\'' -> append("\\'")
-                else -> append(char)
+    fun escapeDriveQueryValue(value: String): String {
+        var firstSpecial = -1
+        for (i in value.indices) {
+            val ch = value[i]
+            if (ch == '\\' || ch == '\'') {
+                firstSpecial = i
+                break
+            }
+        }
+        if (firstSpecial < 0) return value
+        return buildString(value.length + 4) {
+            append(value, 0, firstSpecial)
+            for (i in firstSpecial until value.length) {
+                when (val ch = value[i]) {
+                    '\\' -> append("\\\\")
+                    '\'' -> append("\\'")
+                    else -> append(ch)
+                }
             }
         }
     }
@@ -112,7 +201,7 @@ internal object GoogleMime {
             "multipart 경계 값이 올바르지 않아요."
         }
         require(isValidMimeType(mimeType)) { "multipart 본문 MIME 타입이 올바르지 않아요." }
-        return buildString {
+        return buildString(metadataJson.length + content.length + boundary.length * 3 + mimeType.length + 96) {
             append("--").append(boundary).append("\r\n")
             append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
             append(metadataJson).append("\r\n")
@@ -177,9 +266,8 @@ internal object GoogleMime {
     fun buildMimeMessage(to: String, subject: String, body: String): String {
         val toHeader = formatAddressHeader(to)
         val subjectHeader = encodeHeaderValue(subject)
-        val encodedBody = Base64.getMimeEncoder(76, "\r\n".toByteArray(Charsets.US_ASCII))
-            .encodeToString(body.toByteArray(Charsets.UTF_8))
-        return buildString {
+        val encodedBody = BASE64_MIME_ENCODER.encodeToString(body.toByteArray(Charsets.UTF_8))
+        return buildString(toHeader.length + subjectHeader.length + encodedBody.length + 140) {
             append("To: ").append(toHeader).append("\r\n")
             append("Subject: ").append(subjectHeader).append("\r\n")
             append("MIME-Version: 1.0\r\n")
@@ -201,7 +289,7 @@ internal object GoogleMime {
         if (sanitized.all { it.code in 32..126 }) return sanitized
         val chunks = splitUtf8(sanitized, ENCODED_WORD_BYTES)
         return chunks.joinToString(" ") { chunk ->
-            "=?UTF-8?B?${Base64.getEncoder().encodeToString(chunk.toByteArray(Charsets.UTF_8))}?="
+            "=?UTF-8?B?${BASE64_ENCODER.encodeToString(chunk.toByteArray(Charsets.UTF_8))}?="
         }
     }
 
@@ -210,50 +298,154 @@ internal object GoogleMime {
      * [maxChars]를 넘으면 잘라내고 `truncated`를 표시해요.
      */
     fun decodeGmailBody(payload: JsonObject, maxChars: Int = 20_000): DecodedBody {
+        val limit = maxChars.coerceAtLeast(0)
         val plain = StringBuilder()
-        val html = StringBuilder()
+        var hasPlainContent = false
+        var plainTruncated = false
+        // text/plain이 있으면 text/html은 디코드하지 않도록 원시 데이터 참조만 미뤄 둬요.
+        var htmlParts: MutableList<String>? = null
 
         fun walk(part: JsonObject) {
-            val mime = part.str("mimeType").orEmpty().lowercase(Locale.ROOT)
-            val body = part["body"] as? JsonObject
-            val isAttachment = !part.str("filename").isNullOrBlank() || body?.str("attachmentId") != null
-            val data = body?.str("data")
-            if (!isAttachment && !data.isNullOrBlank()) {
-                val decoded = runCatching { base64UrlDecodeToString(data) }.getOrNull()
-                if (!decoded.isNullOrEmpty()) {
-                    when {
-                        mime.startsWith("text/plain") -> plain.append(decoded)
-                        mime.startsWith("text/html") -> html.append(decoded)
+            if (hasPlainContent && plainTruncated) return
+            val mime = part.str("mimeType").orEmpty()
+            val isPlain = mime.startsWith("text/plain", ignoreCase = true)
+            val isHtml = !isPlain && mime.startsWith("text/html", ignoreCase = true)
+            if (isPlain || (isHtml && !hasPlainContent)) {
+                val body = part.obj("body")
+                val isAttachment = !part.str("filename").isNullOrBlank() || body?.str("attachmentId") != null
+                val data = if (!isAttachment) body?.str("data") else null
+                if (!data.isNullOrBlank()) {
+                    if (isPlain) {
+                        val decoded = runCatching { base64UrlDecodeToString(data) }.getOrNull()
+                        if (!decoded.isNullOrEmpty()) {
+                            if (!hasPlainContent && decoded.isNotBlank()) hasPlainContent = true
+                            val remaining = limit - plain.length
+                            if (decoded.length > remaining) {
+                                if (remaining > 0) plain.append(decoded, 0, remaining)
+                                plainTruncated = true
+                            } else {
+                                plain.append(decoded)
+                            }
+                        }
+                    } else {
+                        val list = htmlParts ?: ArrayList<String>(2).also { htmlParts = it }
+                        list.add(data)
                     }
                 }
             }
-            (part["parts"] as? JsonArray)?.forEach { child ->
-                (child as? JsonObject)?.let(::walk)
+            if (hasPlainContent && plainTruncated) return
+            val parts = part.arr("parts") ?: return
+            for (i in parts.indices) {
+                val child = parts[i] as? JsonObject ?: continue
+                walk(child)
+                if (hasPlainContent && plainTruncated) return
             }
         }
 
         walk(payload)
-        val useHtml = plain.isBlank() && html.isNotBlank()
-        val text = if (useHtml) html.toString() else plain.toString()
-        val truncated = text.length > maxChars
+        if (hasPlainContent) {
+            return DecodedBody(
+                text = plain.toString(),
+                isHtml = false,
+                truncated = plainTruncated,
+            )
+        }
+        val pendingHtml = htmlParts
+        if (!pendingHtml.isNullOrEmpty()) {
+            val html = StringBuilder()
+            var hasHtmlContent = false
+            var htmlTruncated = false
+            for (i in pendingHtml.indices) {
+                if (hasHtmlContent && htmlTruncated) break
+                val decoded = runCatching { base64UrlDecodeToString(pendingHtml[i]) }.getOrNull()
+                if (!decoded.isNullOrEmpty()) {
+                    if (!hasHtmlContent && decoded.isNotBlank()) hasHtmlContent = true
+                    val remaining = limit - html.length
+                    if (decoded.length > remaining) {
+                        if (remaining > 0) html.append(decoded, 0, remaining)
+                        htmlTruncated = true
+                    } else {
+                        html.append(decoded)
+                    }
+                }
+            }
+            if (hasHtmlContent) {
+                return DecodedBody(
+                    text = html.toString(),
+                    isHtml = true,
+                    truncated = htmlTruncated,
+                )
+            }
+        }
         return DecodedBody(
-            text = if (truncated) text.take(maxChars) else text,
-            isHtml = useHtml,
-            truncated = truncated,
+            text = plain.toString(),
+            isHtml = false,
+            truncated = plainTruncated,
         )
     }
 
     /** 메일 payload에서 첨부파일 이름을 모아요. */
     fun collectAttachmentNames(payload: JsonObject): List<String> {
-        val names = mutableListOf<String>()
+        val names = LinkedHashSet<String>()
         fun walk(part: JsonObject) {
-            part.str("filename")?.takeIf { it.isNotBlank() }?.let { names += it }
-            (part["parts"] as? JsonArray)?.forEach { child ->
-                (child as? JsonObject)?.let(::walk)
+            part.str("filename")?.takeIf { it.isNotBlank() }?.let { names.add(it) }
+            val parts = part.arr("parts") ?: return
+            for (i in parts.indices) {
+                val child = parts[i] as? JsonObject ?: continue
+                walk(child)
             }
         }
         walk(payload)
-        return names.distinct()
+        return if (names.isEmpty()) emptyList() else names.toList()
+    }
+
+    private fun isUnreservedAscii(ch: Char): Boolean {
+        val code = ch.code
+        return code < 128 && UNRESERVED_ASCII[code]
+    }
+
+    private fun appendPercentEncoded(target: StringBuilder, value: String, startIndex: Int = 0) {
+        var i = startIndex
+        while (i < value.length) {
+            val ch = value[i]
+            val code = ch.code
+            when {
+                code < 0x80 -> {
+                    if (UNRESERVED_ASCII[code]) {
+                        target.append(ch)
+                    } else {
+                        appendPercentByte(target, code)
+                    }
+                }
+                code < 0x800 -> {
+                    appendPercentByte(target, 0xC0 or (code shr 6))
+                    appendPercentByte(target, 0x80 or (code and 0x3F))
+                }
+                ch.isHighSurrogate() && i + 1 < value.length && value[i + 1].isLowSurrogate() -> {
+                    val cp = Character.toCodePoint(ch, value[i + 1])
+                    i += 1
+                    appendPercentByte(target, 0xF0 or (cp shr 18))
+                    appendPercentByte(target, 0x80 or ((cp shr 12) and 0x3F))
+                    appendPercentByte(target, 0x80 or ((cp shr 6) and 0x3F))
+                    appendPercentByte(target, 0x80 or (cp and 0x3F))
+                }
+                ch.isSurrogate() -> {
+                    appendPercentByte(target, 0x3F)
+                }
+                else -> {
+                    appendPercentByte(target, 0xE0 or (code shr 12))
+                    appendPercentByte(target, 0x80 or ((code shr 6) and 0x3F))
+                    appendPercentByte(target, 0x80 or (code and 0x3F))
+                }
+            }
+            i += 1
+        }
+    }
+
+    private fun appendPercentByte(target: StringBuilder, byteValue: Int) {
+        target.append('%')
+            .append(HEX[(byteValue shr 4) and 0x0F])
+            .append(HEX[byteValue and 0x0F])
     }
 
     private fun formatAddressHeader(value: String): String {
@@ -295,15 +487,41 @@ internal object GoogleMime {
         val chunks = mutableListOf<String>()
         val current = StringBuilder()
         var currentBytes = 0
-        for (char in value) {
-            val charBytes = char.toString().toByteArray(Charsets.UTF_8).size
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            val charCount: Int
+            val charBytes: Int
+            when {
+                ch.code < 0x80 -> {
+                    charCount = 1
+                    charBytes = 1
+                }
+                ch.code < 0x800 -> {
+                    charCount = 1
+                    charBytes = 2
+                }
+                ch.isHighSurrogate() && i + 1 < value.length && value[i + 1].isLowSurrogate() -> {
+                    charCount = 2
+                    charBytes = 4
+                }
+                ch.isSurrogate() -> {
+                    charCount = 1
+                    charBytes = 1
+                }
+                else -> {
+                    charCount = 1
+                    charBytes = 3
+                }
+            }
             if (currentBytes + charBytes > maxBytes && current.isNotEmpty()) {
                 chunks += current.toString()
                 current.setLength(0)
                 currentBytes = 0
             }
-            current.append(char)
+            current.append(value, i, i + charCount)
             currentBytes += charBytes
+            i += charCount
         }
         if (current.isNotEmpty()) chunks += current.toString()
         return chunks

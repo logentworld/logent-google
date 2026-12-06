@@ -8,8 +8,8 @@ import java.io.FileOutputStream
 import java.util.Properties
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 
 /** Google OAuth 설정 키와 엔드포인트예요. */
 internal object GoogleAuthKeys {
@@ -95,7 +95,7 @@ internal object OAuthProtocol {
             val description = root?.str("error_description").orEmpty()
             val message = when {
                 description.isNotBlank() -> if (code.isBlank()) description else "$code: $description"
-                else -> googleApiError(status, body)
+                else -> googleApiError(status, body, root)
             }
             return DeviceCodeResult.Failure(code.ifBlank { "http_$status" }, message)
         }
@@ -147,7 +147,7 @@ internal object OAuthProtocol {
                 val description = root?.str("error_description").orEmpty()
                 val message = when {
                     description.isNotBlank() -> if (error.isNullOrBlank()) description else "$error: $description"
-                    else -> googleApiError(status, body)
+                    else -> googleApiError(status, body, root)
                 }
                 TokenResult.Failure(code, message)
             }
@@ -158,11 +158,13 @@ internal object OAuthProtocol {
     fun nextPollInterval(currentSeconds: Int, slowDownInterval: Int? = null): Int =
         (slowDownInterval ?: (currentSeconds + 5)).coerceAtLeast(currentSeconds + 1)
 
-    private fun parseObject(body: String): JsonObject? =
-        runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+    private fun parseObject(body: String): JsonObject? {
+        if (body.isBlank()) return null
+        return runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+    }
 
     private fun JsonObject.longValue(key: String): Long? =
-        (this[key]?.jsonPrimitive?.contentOrNull)?.toLongOrNull()
+        (this[key] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
 }
 
 /** 사용자가 승인을 마치기 전까지 저장하는 기기 코드 상태예요. */
@@ -199,23 +201,28 @@ internal class PendingDeviceCodeStore(private val host: PluginHost) {
             val parent = file.parentFile
             parent?.mkdirs()
             val temporary = File(parent, "${file.name}.tmp")
-            temporary.delete()
-            temporary.createNewFile()
-            restrict(temporary)
-            val properties = Properties().apply {
-                setProperty("device_code", state.deviceCode)
-                setProperty("user_code", state.userCode)
-                setProperty("verification_url", state.verificationUrl)
-                setProperty("expires_at", state.expiresAtMillis.toString())
-                setProperty("interval", state.intervalSeconds.toString())
-                setProperty("next_poll_at", state.nextPollAtMillis.toString())
-            }
-            FileOutputStream(temporary).use { properties.store(it, null) }
-            if (!temporary.renameTo(file)) {
-                temporary.copyTo(file, overwrite = true)
+            try {
                 temporary.delete()
+                temporary.createNewFile()
+                restrict(temporary)
+                val properties = Properties().apply {
+                    setProperty("device_code", state.deviceCode)
+                    setProperty("user_code", state.userCode)
+                    setProperty("verification_url", state.verificationUrl)
+                    setProperty("expires_at", state.expiresAtMillis.toString())
+                    setProperty("interval", state.intervalSeconds.toString())
+                    setProperty("next_poll_at", state.nextPollAtMillis.toString())
+                }
+                FileOutputStream(temporary).use { properties.store(it, null) }
+                if (!temporary.renameTo(file)) {
+                    temporary.copyTo(file, overwrite = true)
+                    temporary.delete()
+                }
+                restrict(file)
+            } catch (failure: Throwable) {
+                temporary.delete()
+                throw failure
             }
-            restrict(file)
         }
     }
 
@@ -327,10 +334,7 @@ internal class GoogleAuth {
         val request = PluginHttpRequest(
             method = "POST",
             url = GoogleAuthKeys.DEVICE_CODE_ENDPOINT,
-            headers = mapOf(
-                "Content-Type" to GoogleAuthKeys.FORM_CONTENT_TYPE,
-                "Accept" to "application/json",
-            ),
+            headers = FORM_JSON_HEADERS,
             body = OAuthProtocol.deviceCodeRequestBody(clientId, GoogleScopes.all),
             maxResponseBytes = 64 * 1024,
         )
@@ -398,10 +402,7 @@ internal class GoogleAuth {
         val request = PluginHttpRequest(
             method = "POST",
             url = GoogleAuthKeys.TOKEN_ENDPOINT,
-            headers = mapOf(
-                "Content-Type" to GoogleAuthKeys.FORM_CONTENT_TYPE,
-                "Accept" to "application/json",
-            ),
+            headers = FORM_JSON_HEADERS,
             body = OAuthProtocol.tokenPollRequestBody(clientId, clientSecret, pending.deviceCode),
             maxResponseBytes = 64 * 1024,
         )
@@ -479,7 +480,13 @@ internal class GoogleAuth {
         return refreshAccessToken(host)
     }
 
-    suspend fun refreshAccessToken(host: PluginHost): Result<String> {
+    suspend fun refreshAccessToken(host: PluginHost, failedToken: String? = null): Result<String> {
+        if (failedToken != null) {
+            val cached = cachedAccess
+            if (cached != null && cached.value != failedToken && cached.expiresAtMillis > System.currentTimeMillis()) {
+                return Result.success(cached.value)
+            }
+        }
         val clientId = clientId(host) ?: run {
             cachedAccess = null
             return Result.failure(IllegalStateException("OAuth 클라이언트 ID가 설정되지 않았어요."))
@@ -500,10 +507,7 @@ internal class GoogleAuth {
         val request = PluginHttpRequest(
             method = "POST",
             url = GoogleAuthKeys.TOKEN_ENDPOINT,
-            headers = mapOf(
-                "Content-Type" to GoogleAuthKeys.FORM_CONTENT_TYPE,
-                "Accept" to "application/json",
-            ),
+            headers = FORM_JSON_HEADERS,
             body = OAuthProtocol.refreshTokenRequestBody(clientId, clientSecret, refreshToken),
             maxResponseBytes = 64 * 1024,
         )
@@ -524,7 +528,10 @@ internal class GoogleAuth {
                     }
                 }
                 parsed.scope?.takeIf { it.isNotBlank() }?.let { scope ->
-                    host.writeSetting(GoogleAuthKeys.GRANTED_SCOPE, scope)
+                    // 동일한 범위라면 불필요한 설정 디스크 쓰기를 건너뛰어요.
+                    if (host.setting(GoogleAuthKeys.GRANTED_SCOPE) != scope) {
+                        host.writeSetting(GoogleAuthKeys.GRANTED_SCOPE, scope)
+                    }
                 }
                 remember(parsed.accessToken, parsed.expiresInSeconds)
                 Result.success(parsed.accessToken)
@@ -580,4 +587,11 @@ internal class GoogleAuth {
 
     private fun refreshToken(host: PluginHost): String? =
         host.setting(GoogleAuthKeys.REFRESH_TOKEN)?.trim()?.takeIf { it.isNotEmpty() }
+
+    private companion object {
+        val FORM_JSON_HEADERS: Map<String, String> = mapOf(
+            "Content-Type" to GoogleAuthKeys.FORM_CONTENT_TYPE,
+            "Accept" to "application/json",
+        )
+    }
 }

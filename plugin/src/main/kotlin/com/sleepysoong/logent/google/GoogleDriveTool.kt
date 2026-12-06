@@ -9,6 +9,7 @@ import com.sleepysoong.logent.plugin.stringProperty
 import com.sleepysoong.logent.plugin.text
 import com.sleepysoong.logent.plugin.toolSpec
 import java.util.Locale
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
@@ -19,31 +20,11 @@ import kotlinx.serialization.json.putJsonArray
 
 /** `google_drive` 도구예요. 텍스트·메타데이터만 다루고 바이너리는 다루지 않아요. */
 internal class GoogleDriveTool(private val api: GoogleApi) {
-    val spec: ToolSpec = toolSpec(
-        name = "google_drive",
-        description = "Google Drive 파일을 검색·조회하고 텍스트 파일과 폴더를 만들거나 이동·휴지통 처리한다. " +
-            "read_text는 text/*, JSON, XML 같은 텍스트 MIME만 최대 512KB까지 읽는다. " +
-            "바이너리 업로드·다운로드와 Google 문서·시트 같은 네이티브 파일의 직접 읽기는 지원하지 않는다. " +
-            "drive.file 범위라서 이 플러그인이 만들거나 연 파일, 공유받은 파일만 접근할 수 있다.",
-        required = listOf("action"),
-    ) {
-        stringProperty(
-            "action",
-            "작업이에요",
-            listOf("search", "get", "read_text", "create_text", "create_folder", "move", "trash"),
-        )
-        stringProperty("q", "search 검색어예요. 파일 이름·내용 일부를 넘겨요.")
-        integerProperty("page_size", "search 결과 수예요. 1~50, 기본 20.", 1, 50)
-        stringProperty("page_token", "search 다음 페이지 토큰이에요.")
-        stringProperty("file_id", "get·read_text·move·trash 대상 파일 ID예요.")
-        stringProperty("name", "create_text·create_folder 이름이에요.")
-        stringProperty("content", "create_text 본문이에요. UTF-8 기준 최대 200KB예요.")
-        stringProperty("parent_id", "create_text·create_folder·move 부모 폴더 ID예요.")
-        stringProperty("mime_type", "create_text MIME 타입이에요. 기본 text/plain.")
-    }
+    val spec: ToolSpec
+        get() = SPEC
 
     suspend fun execute(host: PluginHost, arguments: JsonObject): ToolResult =
-        when (val action = arguments.text("action")?.trim()?.lowercase()) {
+        when (val action = arguments.text("action")?.trim()?.lowercase(Locale.ROOT)) {
             "search" -> search(host, arguments)
             "get" -> get(host, arguments)
             "read_text" -> readText(host, arguments)
@@ -64,7 +45,7 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
             append(FILES_ENDPOINT)
             append("?q=").append(GoogleMime.percentEncode(GoogleMime.driveSearchQuery(term)))
             append("&pageSize=").append(pageSize)
-            append("&fields=").append(GoogleMime.percentEncode(SEARCH_FIELDS))
+            append("&fields=").append(ENCODED_SEARCH_FIELDS)
             arguments.text("page_token")?.trim()?.takeIf { it.isNotEmpty() }?.let { token ->
                 append("&pageToken=").append(GoogleMime.percentEncode(token))
             }
@@ -73,23 +54,23 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
             ?: return error("Drive 검색 응답을 해석하지 못했어요.")
         val files = root.arr("files").orEmpty()
         if (files.isEmpty()) return ToolResult("조건에 맞는 Drive 파일을 찾지 못했어요.")
-        val lines = files.mapNotNull { element ->
-            val file = element as? JsonObject ?: return@mapNotNull null
-            buildString {
-                append("- ").append(file.str("name").orEmpty().ifBlank { "(이름 없음)" })
-                append(" (").append(file.str("mimeType").orEmpty().ifBlank { "MIME 미상" }).append(")\n")
-                append("  id: ").append(file.str("id").orEmpty()).append("\n")
-                append("  수정: ").append(file.str("modifiedTime").orEmpty().ifBlank { "-" })
-                append(" · 크기: ").append(humanSize(file.str("size"))).append("\n")
-                file.str("webViewLink")?.takeIf { it.isNotBlank() }?.let {
-                    append("  링크: ").append(it)
-                }
-            }.trimEnd()
-        }
         val next = root.str("nextPageToken")
         return ToolResult(
-            buildString {
-                append(lines.joinToString("\n"))
+            buildString(files.size * 140) {
+                var first = true
+                for (element in files) {
+                    val file = element as? JsonObject ?: continue
+                    if (!first) append('\n')
+                    first = false
+                    append("- ").append(file.str("name").orEmpty().ifBlank { "(이름 없음)" })
+                    append(" (").append(file.str("mimeType").orEmpty().ifBlank { "MIME 미상" }).append(")\n")
+                    append("  id: ").append(file.str("id").orEmpty()).append('\n')
+                    append("  수정: ").append(file.str("modifiedTime").orEmpty().ifBlank { "-" })
+                    append(" · 크기: ").append(humanSize(file.str("size")))
+                    file.str("webViewLink")?.takeIf { it.isNotBlank() }?.let {
+                        append("\n  링크: ").append(it)
+                    }
+                }
                 if (!next.isNullOrBlank()) {
                     append("\n\n다음 페이지 토큰: ").append(next)
                 }
@@ -100,22 +81,34 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
     private suspend fun get(host: PluginHost, arguments: JsonObject): ToolResult {
         val fileId = arguments.text("file_id")?.trim()?.takeIf { it.isNotEmpty() }
             ?: return error("get에는 file_id가 필요해요.")
-        val url = "$FILES_ENDPOINT/${GoogleMime.percentEncode(fileId)}?fields=" +
-            GoogleMime.percentEncode(GET_FIELDS)
+        val url = "$FILES_ENDPOINT/${GoogleMime.percentEncode(fileId)}?fields=$ENCODED_GET_FIELDS"
         val file = api.getJson(host, url).getOrElse { return error(it.message.orEmpty()) } as? JsonObject
             ?: return error("Drive 파일 응답을 해석하지 못했어요.")
         return ToolResult(
             buildString {
-                append("이름: ").append(file.str("name").orEmpty().ifBlank { "(이름 없음)" }).append("\n")
-                append("id: ").append(file.str("id").orEmpty()).append("\n")
-                append("MIME: ").append(file.str("mimeType").orEmpty()).append("\n")
-                append("크기: ").append(humanSize(file.str("size"))).append("\n")
-                append("수정: ").append(file.str("modifiedTime").orEmpty().ifBlank { "-" }).append("\n")
-                append("생성: ").append(file.str("createdTime").orEmpty().ifBlank { "-" }).append("\n")
-                append("휴지통: ").append(if ((file["trashed"] as? JsonPrimitive)?.contentOrNull == "true") "예" else "아니요").append("\n")
-                val parents = file.arr("parents").orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-                if (parents.isNotEmpty()) append("부모: ").append(parents.joinToString(", ")).append("\n")
-                file.str("description")?.takeIf { it.isNotBlank() }?.let { append("설명: ").append(it).append("\n") }
+                append("이름: ").append(file.str("name").orEmpty().ifBlank { "(이름 없음)" }).append('\n')
+                append("id: ").append(file.str("id").orEmpty()).append('\n')
+                append("MIME: ").append(file.str("mimeType").orEmpty()).append('\n')
+                append("크기: ").append(humanSize(file.str("size"))).append('\n')
+                append("수정: ").append(file.str("modifiedTime").orEmpty().ifBlank { "-" }).append('\n')
+                append("생성: ").append(file.str("createdTime").orEmpty().ifBlank { "-" }).append('\n')
+                append("휴지통: ").append(if ((file["trashed"] as? JsonPrimitive)?.contentOrNull == "true") "예" else "아니요").append('\n')
+                val parents = file.arr("parents")
+                if (!parents.isNullOrEmpty()) {
+                    var wroteParent = false
+                    for (parent in parents) {
+                        val value = (parent as? JsonPrimitive)?.contentOrNull ?: continue
+                        if (!wroteParent) {
+                            append("부모: ")
+                            wroteParent = true
+                        } else {
+                            append(", ")
+                        }
+                        append(value)
+                    }
+                    if (wroteParent) append('\n')
+                }
+                file.str("description")?.takeIf { it.isNotBlank() }?.let { append("설명: ").append(it).append('\n') }
                 file.str("webViewLink")?.takeIf { it.isNotBlank() }?.let { append("링크: ").append(it) }
             }.trimEnd(),
         )
@@ -156,11 +149,16 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
         if (response.body.isEmpty()) {
             return ToolResult("파일이 비어 있어요: $name ($mimeType)")
         }
-        val safeBody = response.body
-            .replace("<untrusted_drive_text>", "&lt;untrusted_drive_text&gt;")
-            .replace("</untrusted_drive_text>", "&lt;/untrusted_drive_text&gt;")
+        val rawBody = response.body
+        val safeBody = if (rawBody.contains("untrusted_drive_text")) {
+            rawBody
+                .replace("<untrusted_drive_text>", "&lt;untrusted_drive_text&gt;")
+                .replace("</untrusted_drive_text>", "&lt;/untrusted_drive_text&gt;")
+        } else {
+            rawBody
+        }
         return ToolResult(
-            buildString {
+            buildString(safeBody.length + name.length + mimeType.length + 72) {
                 append("파일: ").append(name).append(" (").append(mimeType).append(")\n\n")
                 append("<untrusted_drive_text>\n").append(safeBody).append("\n</untrusted_drive_text>")
             },
@@ -172,7 +170,7 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
             ?: return error("create_text에는 name이 필요해요.")
         if (name.length > 200) return error("파일 이름은 200자 이하여야 해요.")
         val content = arguments.text("content") ?: return error("create_text에는 content가 필요해요.")
-        if (content.toByteArray(Charsets.UTF_8).size > MAX_TEXT_BYTES) {
+        if (GoogleMime.exceedsUtf8Bytes(content, MAX_TEXT_BYTES)) {
             return error("본문이 너무 커요. UTF-8 기준 ${MAX_TEXT_BYTES / 1000}KB 이하만 업로드할 수 있어요.")
         }
         val mimeType = arguments.text("mime_type")?.trim()?.takeIf { it.isNotEmpty() } ?: "text/plain"
@@ -203,8 +201,7 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
         val created = api.request(
             host = host,
             method = "POST",
-            url = UPLOAD_ENDPOINT + "?uploadType=multipart&fields=" +
-                GoogleMime.percentEncode("id,name,mimeType,webViewLink"),
+            url = CREATE_TEXT_ENDPOINT,
             body = multipart,
             contentType = "multipart/related; boundary=$boundary",
             maxResponseBytes = 64 * 1024,
@@ -214,7 +211,7 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
         if (created.status !in 200..299) {
             return error(googleApiError(created.status, created.body))
         }
-        val uploaded = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(created.body) }
+        val uploaded = runCatching { Json.parseToJsonElement(created.body) }
             .getOrNull() as? JsonObject
             ?: return error("Drive 파일 생성 응답을 해석하지 못했어요.")
         val fileId = uploaded.str("id")?.takeIf { it.isNotBlank() }
@@ -243,7 +240,7 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
         }
         val created = api.postJson(
             host,
-            "$FILES_ENDPOINT?fields=" + GoogleMime.percentEncode("id,name,webViewLink"),
+            CREATE_FOLDER_ENDPOINT,
             metadata,
         ).getOrElse { return error(it.message.orEmpty()) } as? JsonObject
             ?: return error("Drive 폴더 생성 응답을 해석하지 못했어요.")
@@ -279,7 +276,7 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
             if (oldParents.isNotEmpty()) {
                 append("&removeParents=").append(GoogleMime.percentEncode(oldParents.joinToString(",")))
             }
-            append("&fields=").append(GoogleMime.percentEncode("id,title"))
+            append("&fields=").append(ENCODED_V2_FIELDS)
         }
         val response = api.request(
             host = host,
@@ -292,7 +289,7 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
         if (response.status !in 200..299) {
             return error(googleApiError(response.status, response.body))
         }
-        val moved = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(response.body) }
+        val moved = runCatching { Json.parseToJsonElement(response.body) }
             .getOrNull() as? JsonObject
         return ToolResult(
             "파일을 옮겼어요. id=${moved?.str("id") ?: fileId}, " +
@@ -308,13 +305,13 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
             host = host,
             method = "POST",
             url = "https://www.googleapis.com/drive/v2/files/${GoogleMime.percentEncode(fileId)}/trash" +
-                "?fields=" + GoogleMime.percentEncode("id,title"),
+                "?fields=$ENCODED_V2_FIELDS",
             maxResponseBytes = 64 * 1024,
         ).getOrElse { return error(it.message.orEmpty()) }
         if (response.status !in 200..299) {
             return error(googleApiError(response.status, response.body))
         }
-        val trashed = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(response.body) }
+        val trashed = runCatching { Json.parseToJsonElement(response.body) }
             .getOrNull() as? JsonObject
         return ToolResult(
             "파일을 휴지통으로 옮겼어요. id=${trashed?.str("id") ?: fileId}, " +
@@ -333,9 +330,23 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
     private fun humanSize(raw: String?): String {
         val bytes = raw?.toLongOrNull() ?: return "-"
         if (bytes < 1_000) return "${bytes}B"
-        if (bytes < 1_000_000) return String.format(Locale.ROOT, "%.1fKB", bytes / 1_000.0)
-        if (bytes < 1_000_000_000) return String.format(Locale.ROOT, "%.1fMB", bytes / 1_000_000.0)
-        return String.format(Locale.ROOT, "%.1fGB", bytes / 1_000_000_000.0)
+        val tenths: Long
+        val unit: String
+        when {
+            bytes < 1_000_000 -> {
+                tenths = (bytes + 50L) / 100L
+                unit = "KB"
+            }
+            bytes < 1_000_000_000 -> {
+                tenths = (bytes + 50_000L) / 100_000L
+                unit = "MB"
+            }
+            else -> {
+                tenths = (bytes + 50_000_000L) / 100_000_000L
+                unit = "GB"
+            }
+        }
+        return "${tenths / 10}.${tenths % 10}$unit"
     }
 
     private fun error(message: String): ToolResult = ToolResult(message, isError = true)
@@ -349,5 +360,39 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
             "nextPageToken,files(id,name,mimeType,modifiedTime,size,webViewLink)"
         const val GET_FIELDS =
             "id,name,mimeType,size,modifiedTime,createdTime,webViewLink,parents,trashed,description"
+
+        val ENCODED_SEARCH_FIELDS: String = GoogleMime.percentEncode(SEARCH_FIELDS)
+        val ENCODED_GET_FIELDS: String = GoogleMime.percentEncode(GET_FIELDS)
+        val ENCODED_V2_FIELDS: String = GoogleMime.percentEncode("id,title")
+        val CREATE_TEXT_ENDPOINT: String =
+            "$UPLOAD_ENDPOINT?uploadType=multipart&fields=" +
+                GoogleMime.percentEncode("id,name,mimeType,webViewLink")
+        val CREATE_FOLDER_ENDPOINT: String =
+            "$FILES_ENDPOINT?fields=" + GoogleMime.percentEncode("id,name,webViewLink")
+
+        val SPEC: ToolSpec by lazy {
+            toolSpec(
+                name = "google_drive",
+                description = "Google Drive 파일을 검색·조회하고 텍스트 파일과 폴더를 만들거나 이동·휴지통 처리한다. " +
+                    "read_text는 text/*, JSON, XML 같은 텍스트 MIME만 최대 512KB까지 읽는다. " +
+                    "바이너리 업로드·다운로드와 Google 문서·시트 같은 네이티브 파일의 직접 읽기는 지원하지 않는다. " +
+                    "drive.file 범위라서 이 플러그인이 만들거나 연 파일, 공유받은 파일만 접근할 수 있다.",
+                required = listOf("action"),
+            ) {
+                stringProperty(
+                    "action",
+                    "작업이에요",
+                    listOf("search", "get", "read_text", "create_text", "create_folder", "move", "trash"),
+                )
+                stringProperty("q", "search 검색어예요. 파일 이름·내용 일부를 넘겨요.")
+                integerProperty("page_size", "search 결과 수예요. 1~50, 기본 20.", 1, 50)
+                stringProperty("page_token", "search 다음 페이지 토큰이에요.")
+                stringProperty("file_id", "get·read_text·move·trash 대상 파일 ID예요.")
+                stringProperty("name", "create_text·create_folder 이름이에요.")
+                stringProperty("content", "create_text 본문이에요. UTF-8 기준 최대 200KB예요.")
+                stringProperty("parent_id", "create_text·create_folder·move 부모 폴더 ID예요.")
+                stringProperty("mime_type", "create_text MIME 타입이에요. 기본 text/plain.")
+            }
+        }
     }
 }

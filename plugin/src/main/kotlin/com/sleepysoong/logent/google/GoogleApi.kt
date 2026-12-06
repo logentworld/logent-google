@@ -9,7 +9,6 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 
 internal class GoogleApiException(message: String) : IllegalStateException(message)
 
@@ -67,7 +66,7 @@ internal class GoogleApi(private val auth: GoogleAuth) {
         val token = auth.accessToken(host).getOrElse { return Result.failure(it) }
 
         fun build(accessToken: String): PluginHttpRequest {
-            val headers = buildMap {
+            val headers = buildMap(if (contentType != null) 3 else 2) {
                 put("Accept", "application/json")
                 if (contentType != null) put("Content-Type", contentType)
                 put("Authorization", "Bearer $accessToken")
@@ -88,7 +87,7 @@ internal class GoogleApi(private val auth: GoogleAuth) {
         }
         if (first.status != 401) return Result.success(first)
 
-        val renewed = auth.refreshAccessToken(host).getOrElse { error ->
+        val renewed = auth.refreshAccessToken(host, failedToken = token).getOrElse { error ->
             return Result.failure(
                 IllegalStateException(
                     "Google 인증을 갱신하지 못했어요. google_auth start로 다시 연결해 주세요. " +
@@ -117,8 +116,11 @@ internal class GoogleApi(private val auth: GoogleAuth) {
 }
 
 /** Google·OAuth 오류 본문에서 사람이 읽을 메시지를 만들어요. 토큰 값은 담지 않아요. */
-internal fun googleApiError(status: Int, body: String): String {
-    val detail = extractErrorDetail(body)
+internal fun googleApiError(status: Int, body: String): String =
+    googleApiError(status, body, parsed = null)
+
+internal fun googleApiError(status: Int, body: String, parsed: JsonObject?): String {
+    val detail = extractErrorDetail(body, parsed)
     val summary = when (status) {
         400 -> "Google 요청이 올바르지 않아요"
         401 -> "Google 인증이 거부됐어요. google_auth status로 연결 상태를 확인하고, 필요하면 google_auth start로 다시 연결해 주세요"
@@ -135,9 +137,18 @@ internal fun googleApiError(status: Int, body: String): String {
     }
 }
 
-private fun extractErrorDetail(body: String): String {
-    if (body.isBlank()) return ""
-    val parsed = runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull() ?: return ""
+private fun extractErrorDetail(body: String, preParsed: JsonObject?): String {
+    val parsed = preParsed ?: run {
+        var firstNonWs = -1
+        for (i in body.indices) {
+            if (!body[i].isWhitespace()) {
+                firstNonWs = i
+                break
+            }
+        }
+        if (firstNonWs < 0 || body[firstNonWs] != '{') return ""
+        runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull() ?: return ""
+    }
     val detail = when (val error = parsed["error"]) {
         is JsonObject -> error.str("message")
         is JsonPrimitive -> {
@@ -151,5 +162,8 @@ private fun extractErrorDetail(body: String): String {
         }
         else -> null
     }
-    return detail.orEmpty().replace('\n', ' ').replace('\r', ' ').take(400)
+    if (detail.isNullOrEmpty()) return ""
+    return buildString(minOf(detail.length, 400)) {
+        GoogleMime.appendSingleLine(this, detail, 400)
+    }
 }
