@@ -33,7 +33,11 @@ include(":plugin")
 
 // 소스 API는 명시적으로 선택한 개발 빌드에서만 사용해요.
 if (providers.gradleProperty("logentPluginApiSource").orNull == "true") {
-    includeBuild("../logent-plugin-api") {
+    val apiSourceDir = listOf("../logent-plugin-api", "../plugin")
+        .map { file(it) }
+        .firstOrNull { it.isDirectory }
+        ?: file("../logent-plugin-api")
+    includeBuild(apiSourceDir) {
         dependencySubstitution {
             substitute(module("${apiPin.getProperty("group")}:${apiPin.getProperty("artifact")}"))
                 .using(project(":plugin-api"))
