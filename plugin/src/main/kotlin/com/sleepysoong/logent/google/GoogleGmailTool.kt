@@ -110,13 +110,7 @@ internal class GoogleGmailTool(private val api: GoogleApi) {
                 },
             )
         }
-        val safeBody = if (decoded.text.contains("untrusted_email_body")) {
-            decoded.text
-                .replace("<untrusted_email_body>", "&lt;untrusted_email_body&gt;")
-                .replace("</untrusted_email_body>", "&lt;/untrusted_email_body&gt;")
-        } else {
-            decoded.text
-        }
+        val safeBody = GoogleBoundary.escape(decoded.text)
         return ToolResult(
             buildString(headers.length + safeBody.length + 128) {
                 append(headers)

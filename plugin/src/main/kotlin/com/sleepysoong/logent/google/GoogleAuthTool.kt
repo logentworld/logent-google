@@ -113,7 +113,7 @@ internal class GoogleAuthTool(private val auth: GoogleAuth) {
                 )
             },
             onFailure = { error ->
-                ToolResult("갱신 토큰을 삭제하지 못했어요: ${error.message.orEmpty()}", isError = true)
+                ToolResult("Google 연결 정보를 삭제하지 못했어요: ${error.message.orEmpty()}", isError = true)
             },
         )
 

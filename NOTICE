@@ -4,7 +4,7 @@
 소스나 바이너리를 복사하지 않았어요.
 
 - 플러그인 id: `com.sleepysoong.logent.google`
-- 공개 API: `com.sleepysoong.logent:logent-plugin-api:4.5.0`
+- 공개 API: `com.sleepysoong.logent:logent-plugin-api:5.0.1`
   (Maven 좌표와 소스 커밋은 `plugin-api.lock`에 고정해요.)
 - 라이선스: GNU General Public License v3.0 (`LICENSE`)
 - 패키징 정의: `logent-plugin.json`, key `sleepysoong:google`

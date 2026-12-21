@@ -1,6 +1,7 @@
 package com.sleepysoong.logent.google
 
 import com.sleepysoong.logent.plugin.LogentPlugin
+import com.sleepysoong.logent.plugin.PLUGIN_API_VERSION
 import com.sleepysoong.logent.plugin.PluginHost
 import com.sleepysoong.logent.plugin.PluginSetting
 import com.sleepysoong.logent.plugin.PluginSettingKind
@@ -19,7 +20,7 @@ class GooglePlugin : LogentPlugin {
     override val id: String = "com.sleepysoong.logent.google"
     override val name: String = "Google"
     override val version: String = BuildConfig.PLUGIN_VERSION
-    override val apiVersion: Int = 4
+    override val apiVersion: Int = PLUGIN_API_VERSION
 
     @Volatile
     private var host: PluginHost? = null

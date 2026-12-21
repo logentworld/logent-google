@@ -7,7 +7,7 @@ Logent에서 Google Drive·Gmail·Google Calendar·Google Photos를 다루고 An
 - 플러그인 id: `com.sleepysoong.logent.google`
 - 플러그인 key: `sleepysoong:google`
 - 진입점: `com.sleepysoong.logent.google.GooglePlugin`
-- 공개 API: Logent 플러그인 API 4.5.0
+- 공개 API: Logent 플러그인 API 5.0.1
 - 인증: OAuth 2.0 Device Authorization Grant (기기 승인)
 
 `logent-plugin.json`의 `entry`와 실제 구현 클래스가 같아야 해요. `dependencies`는 비어 있어요.

@@ -149,14 +149,7 @@ internal class GoogleDriveTool(private val api: GoogleApi) {
         if (response.body.isEmpty()) {
             return ToolResult("파일이 비어 있어요: $name ($mimeType)")
         }
-        val rawBody = response.body
-        val safeBody = if (rawBody.contains("untrusted_drive_text")) {
-            rawBody
-                .replace("<untrusted_drive_text>", "&lt;untrusted_drive_text&gt;")
-                .replace("</untrusted_drive_text>", "&lt;/untrusted_drive_text&gt;")
-        } else {
-            rawBody
-        }
+        val safeBody = GoogleBoundary.escape(response.body)
         return ToolResult(
             buildString(safeBody.length + name.length + mimeType.length + 72) {
                 append("파일: ").append(name).append(" (").append(mimeType).append(")\n\n")

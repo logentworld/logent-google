@@ -6,6 +6,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Properties
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -213,9 +216,24 @@ internal class PendingDeviceCodeStore(private val host: PluginHost) {
                     setProperty("interval", state.intervalSeconds.toString())
                     setProperty("next_poll_at", state.nextPollAtMillis.toString())
                 }
-                FileOutputStream(temporary).use { properties.store(it, null) }
+                FileOutputStream(temporary).use { output ->
+                    properties.store(output, null)
+                    output.flush()
+                    output.fd.sync()
+                }
+                restrict(temporary)
                 if (!temporary.renameTo(file)) {
-                    temporary.copyTo(file, overwrite = true)
+                    if (!file.exists()) {
+                        file.createNewFile()
+                    }
+                    restrict(file)
+                    FileOutputStream(file).use { output ->
+                        FileInputStream(temporary).use { input ->
+                            input.copyTo(output)
+                        }
+                        output.flush()
+                        output.fd.sync()
+                    }
                     temporary.delete()
                 }
                 restrict(file)
@@ -295,11 +313,18 @@ internal data class AuthStatus(
 internal class GoogleAuth {
     private data class CachedAccess(val value: String, val expiresAtMillis: Long)
 
+    private val authGeneration = AtomicLong(0L)
+    private val stateLock = Any()
+    private val refreshMutex = Mutex()
+
     @Volatile
     private var cachedAccess: CachedAccess? = null
 
     fun clearMemory() {
-        cachedAccess = null
+        synchronized(stateLock) {
+            authGeneration.incrementAndGet()
+            cachedAccess = null
+        }
     }
 
     fun isConnected(host: PluginHost): Boolean = refreshToken(host) != null
@@ -399,6 +424,7 @@ internal class GoogleAuth {
             return Result.success(PollOutcome.Waiting(remaining))
         }
 
+        val generation = authGeneration.get()
         val request = PluginHttpRequest(
             method = "POST",
             url = GoogleAuthKeys.TOKEN_ENDPOINT,
@@ -424,17 +450,25 @@ internal class GoogleAuth {
                         ),
                     )
                 }
-                host.writeSetting(GoogleAuthKeys.REFRESH_TOKEN, refreshToken).getOrElse { error ->
+                synchronized(stateLock) {
+                    if (authGeneration.get() != generation) {
+                        store.clear()
+                        return Result.failure(
+                            IllegalStateException("기기 승인 확인 중 Google 인증 상태가 초기화됐어요. 다시 연결해 주세요."),
+                        )
+                    }
+                    host.writeSetting(GoogleAuthKeys.REFRESH_TOKEN, refreshToken).getOrElse { error ->
+                        store.clear()
+                        return Result.failure(
+                            IllegalStateException("갱신 토큰을 SECRET 설정에 저장하지 못했어요: ${error.message.orEmpty()}"),
+                        )
+                    }
+                    parsed.scope?.takeIf { it.isNotBlank() }?.let { scope ->
+                        host.writeSetting(GoogleAuthKeys.GRANTED_SCOPE, scope)
+                    }
+                    remember(parsed.accessToken, parsed.expiresInSeconds)
                     store.clear()
-                    return Result.failure(
-                        IllegalStateException("갱신 토큰을 SECRET 설정에 저장하지 못했어요: ${error.message.orEmpty()}"),
-                    )
                 }
-                parsed.scope?.takeIf { it.isNotBlank() }?.let { scope ->
-                    host.writeSetting(GoogleAuthKeys.GRANTED_SCOPE, scope)
-                }
-                remember(parsed.accessToken, parsed.expiresInSeconds)
-                store.clear()
                 Result.success(PollOutcome.Connected(parsed.scope))
             }
 
@@ -480,95 +514,133 @@ internal class GoogleAuth {
         return refreshAccessToken(host)
     }
 
-    suspend fun refreshAccessToken(host: PluginHost, failedToken: String? = null): Result<String> {
-        if (failedToken != null) {
-            val cached = cachedAccess
-            if (cached != null && cached.value != failedToken && cached.expiresAtMillis > System.currentTimeMillis()) {
-                return Result.success(cached.value)
+    suspend fun refreshAccessToken(host: PluginHost, failedToken: String? = null): Result<String> =
+        refreshMutex.withLock {
+            val generation: Long
+            val clientId: String
+            val clientSecret: String
+            val refreshToken: String
+            synchronized(stateLock) {
+                val cached = cachedAccess
+                if (cached != null &&
+                    cached.expiresAtMillis > System.currentTimeMillis() &&
+                    (failedToken == null || cached.value != failedToken)
+                ) {
+                    return@withLock Result.success(cached.value)
+                }
+                generation = authGeneration.get()
+                clientId = clientId(host) ?: run {
+                    cachedAccess = null
+                    return@withLock Result.failure(IllegalStateException("OAuth 클라이언트 ID가 설정되지 않았어요."))
+                }
+                clientSecret = clientSecret(host) ?: run {
+                    cachedAccess = null
+                    return@withLock Result.failure(IllegalStateException("OAuth 클라이언트 보안 비밀이 설정되지 않았어요."))
+                }
+                refreshToken = refreshToken(host) ?: run {
+                    cachedAccess = null
+                    return@withLock Result.failure(
+                        IllegalStateException(
+                            "Google 계정이 연결되어 있지 않아요. google_auth start로 연결해 주세요.",
+                        ),
+                    )
+                }
             }
-        }
-        val clientId = clientId(host) ?: run {
-            cachedAccess = null
-            return Result.failure(IllegalStateException("OAuth 클라이언트 ID가 설정되지 않았어요."))
-        }
-        val clientSecret = clientSecret(host) ?: run {
-            cachedAccess = null
-            return Result.failure(IllegalStateException("OAuth 클라이언트 보안 비밀이 설정되지 않았어요."))
-        }
-        val refreshToken = refreshToken(host) ?: run {
-            cachedAccess = null
-            return Result.failure(
-                IllegalStateException(
-                    "Google 계정이 연결되어 있지 않아요. google_auth start로 연결해 주세요.",
-                ),
+
+            val request = PluginHttpRequest(
+                method = "POST",
+                url = GoogleAuthKeys.TOKEN_ENDPOINT,
+                headers = FORM_JSON_HEADERS,
+                body = OAuthProtocol.refreshTokenRequestBody(clientId, clientSecret, refreshToken),
+                maxResponseBytes = 64 * 1024,
             )
-        }
-
-        val request = PluginHttpRequest(
-            method = "POST",
-            url = GoogleAuthKeys.TOKEN_ENDPOINT,
-            headers = FORM_JSON_HEADERS,
-            body = OAuthProtocol.refreshTokenRequestBody(clientId, clientSecret, refreshToken),
-            maxResponseBytes = 64 * 1024,
-        )
-        val response = host.http(request).getOrElse { error ->
-            cachedAccess = null
-            return Result.failure(
-                IllegalStateException("Google 액세스 토큰을 갱신하지 못했어요: ${error.message.orEmpty()}"),
-            )
-        }
-        return when (val parsed = OAuthProtocol.parseTokenResponse(response.status, response.body)) {
-            is TokenResult.Success -> {
-                parsed.refreshToken?.takeIf { it.isNotBlank() }?.let { renewed ->
-                    host.writeSetting(GoogleAuthKeys.REFRESH_TOKEN, renewed).getOrElse { error ->
-                        cachedAccess = null
-                        return Result.failure(
-                            IllegalStateException("새 갱신 토큰을 SECRET 설정에 저장하지 못했어요: ${error.message.orEmpty()}"),
-                        )
-                    }
+            val response = host.http(request).getOrElse { error ->
+                synchronized(stateLock) {
+                    if (authGeneration.get() == generation) cachedAccess = null
                 }
-                parsed.scope?.takeIf { it.isNotBlank() }?.let { scope ->
-                    // 동일한 범위라면 불필요한 설정 디스크 쓰기를 건너뛰어요.
-                    if (host.setting(GoogleAuthKeys.GRANTED_SCOPE) != scope) {
-                        host.writeSetting(GoogleAuthKeys.GRANTED_SCOPE, scope)
-                    }
-                }
-                remember(parsed.accessToken, parsed.expiresInSeconds)
-                Result.success(parsed.accessToken)
-            }
-
-            is TokenResult.Failure -> {
-                cachedAccess = null
-                val message = when (parsed.code) {
-                    "invalid_grant" ->
-                        "Google 연결이 만료됐거나 해제됐어요. google_auth start로 다시 연결해 주세요."
-                    "invalid_client" ->
-                        "OAuth 클라이언트 ID·보안 비밀이 올바르지 않아요. Google Cloud Console 값을 다시 확인해 주세요."
-                    "unauthorized_client" ->
-                        "이 OAuth 클라이언트는 기기 승인 방식을 지원하지 않아요. 클라이언트 유형을 확인해 주세요."
-                    else ->
-                        "Google 액세스 토큰을 갱신하지 못했어요 (${parsed.code}). google_auth start로 다시 연결해 주세요."
-                }
-                Result.failure(IllegalStateException(message))
-            }
-
-            else -> {
-                cachedAccess = null
-                Result.failure(
-                    IllegalStateException(
-                        "Google 토큰 갱신 응답을 이해하지 못했어요. google_auth start로 다시 연결해 주세요.",
-                    ),
+                return@withLock Result.failure(
+                    IllegalStateException("Google 액세스 토큰을 갱신하지 못했어요: ${error.message.orEmpty()}"),
                 )
             }
-        }
-    }
+            when (val parsed = OAuthProtocol.parseTokenResponse(response.status, response.body)) {
+                is TokenResult.Success -> synchronized(stateLock) {
+                    if (authGeneration.get() != generation) {
+                        return@withLock Result.failure(
+                            IllegalStateException(
+                                "토큰 갱신 중 Google 인증 상태가 초기화됐어요. 다시 연결해 주세요.",
+                            ),
+                        )
+                    }
+                    parsed.refreshToken?.takeIf { it.isNotBlank() }?.let { renewed ->
+                        host.writeSetting(GoogleAuthKeys.REFRESH_TOKEN, renewed).getOrElse { error ->
+                            cachedAccess = null
+                            return@withLock Result.failure(
+                                IllegalStateException("새 갱신 토큰을 SECRET 설정에 저장하지 못했어요: ${error.message.orEmpty()}"),
+                            )
+                        }
+                    }
+                    parsed.scope?.takeIf { it.isNotBlank() }?.let { scope ->
+                        // 동일한 범위라면 불필요한 설정 디스크 쓰기를 건너뛰어요.
+                        if (host.setting(GoogleAuthKeys.GRANTED_SCOPE) != scope) {
+                            host.writeSetting(GoogleAuthKeys.GRANTED_SCOPE, scope)
+                        }
+                    }
+                    remember(parsed.accessToken, parsed.expiresInSeconds)
+                    Result.success(parsed.accessToken)
+                }
 
-    fun logout(host: PluginHost): Result<Unit> {
+                is TokenResult.Failure -> {
+                    synchronized(stateLock) {
+                        if (authGeneration.get() == generation) cachedAccess = null
+                    }
+                    val message = when (parsed.code) {
+                        "invalid_grant" ->
+                            "Google 연결이 만료됐거나 해제됐어요. google_auth start로 다시 연결해 주세요."
+                        "invalid_client" ->
+                            "OAuth 클라이언트 ID·보안 비밀이 올바르지 않아요. Google Cloud Console 값을 다시 확인해 주세요."
+                        "unauthorized_client" ->
+                            "이 OAuth 클라이언트는 기기 승인 방식을 지원하지 않아요. 클라이언트 유형을 확인해 주세요."
+                        else ->
+                            "Google 액세스 토큰을 갱신하지 못했어요 (${parsed.code}). google_auth start로 다시 연결해 주세요."
+                    }
+                    Result.failure(IllegalStateException(message))
+                }
+
+                else -> {
+                    synchronized(stateLock) {
+                        if (authGeneration.get() == generation) cachedAccess = null
+                    }
+                    Result.failure(
+                        IllegalStateException(
+                            "Google 토큰 갱신 응답을 이해하지 못했어요. google_auth start로 다시 연결해 주세요.",
+                        ),
+                    )
+                }
+            }
+        }
+
+    fun logout(host: PluginHost): Result<Unit> = synchronized(stateLock) {
+        authGeneration.incrementAndGet()
         cachedAccess = null
         PendingDeviceCodeStore(host).clear()
-        val result = host.writeSetting(GoogleAuthKeys.REFRESH_TOKEN, "")
-        host.writeSetting(GoogleAuthKeys.GRANTED_SCOPE, "")
-        return result
+        val tokenResult = host.writeSetting(GoogleAuthKeys.REFRESH_TOKEN, "")
+        val scopeResult = host.writeSetting(GoogleAuthKeys.GRANTED_SCOPE, "")
+        when {
+            tokenResult.isFailure && scopeResult.isFailure -> Result.failure(
+                IllegalStateException(
+                    "갱신 토큰과 부여된 범위를 삭제하지 못했어요: " +
+                        "${tokenResult.exceptionOrNull()?.message.orEmpty()}; " +
+                        scopeResult.exceptionOrNull()?.message.orEmpty(),
+                ),
+            )
+            tokenResult.isFailure -> tokenResult
+            scopeResult.isFailure -> Result.failure(
+                IllegalStateException(
+                    "부여된 OAuth 범위를 삭제하지 못했어요: ${scopeResult.exceptionOrNull()?.message.orEmpty()}",
+                ),
+            )
+            else -> Result.success(Unit)
+        }
     }
 
     private fun remember(accessToken: String, expiresInSeconds: Long) {
